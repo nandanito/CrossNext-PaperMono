@@ -20,9 +20,10 @@ adds what the PaperMono needs. Additional references include
 For the Xteink X4 Pro, install [upstream CrossNext](https://github.com/manuelx900/CrossNext).
 
 > [!NOTE]
-> **Early port.** Installing over USB, the microSD card, reading, turning pages
-> and leaving a book have been tested on a PaperMono. The rest of the hardware is
-> still being checked; see the [hardware checklist](docs/papermono.md#hardware-verification).
+> **Early port.** CrossNext 2.1.0 has not been tested on a PaperMono yet.
+> Installing over USB, the microSD card, reading, turning pages and leaving a
+> book were tested with an earlier version. The rest of the hardware is still
+> being checked; see the [hardware checklist](docs/papermono.md#hardware-verification).
 
 ![CrossNext screens](docs/images/overview.png)
 

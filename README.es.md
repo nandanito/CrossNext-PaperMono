@@ -18,9 +18,10 @@ añade lo que necesita el PaperMono. Referencias adicionales:
 [CrossNext original](https://github.com/manuelx900/CrossNext).
 
 > [!NOTE]
-> **Adaptación inicial.** En un PaperMono se han probado la instalación por USB,
-> la microSD, la lectura, el paso de página y la salida de un libro. El resto del
-> hardware aún se está comprobando; consulta la
+> **Adaptación inicial.** CrossNext 2.1.0 aún no se ha probado en un PaperMono.
+> La instalación por USB, la microSD, la lectura, el paso de página y la salida
+> de un libro se probaron con una versión anterior. El resto del hardware aún se
+> está comprobando; consulta la
 > [lista de verificación](docs/papermono.md#hardware-verification).
 
 ![Pantallas de CrossNext](docs/images/overview.png)
