@@ -8,6 +8,7 @@ You need a C/C++ compiler with C++17 support, Python 3, and a POSIX shell.
 
 ```sh
 python3 libs/hardware/BoardConfig/test/host/run_papermono_boot.py
+sh libs/hardware/InputManager/test/host/run_papermono.sh
 ```
 
 Runs `PaperMonoBoard.h` against a model PMIC and IO expander. An expander that
@@ -15,6 +16,9 @@ misses its first probes after a PMIC restart must still come up within the boot
 wait, whichever manager starts first. A failed setup must stay cached, so no rail
 in use is switched off later, and the power button must keep working. A failed
 expander read or mode write must not leave the touch controller in reset.
+
+The input test checks that a power click stays a click when polls are late or a
+side key is held, and that holding both side keys still counts as a long press.
 
 ## UI, books, credentials, and input
 
