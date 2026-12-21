@@ -344,7 +344,9 @@ bool ReaderActivity::handleReaderTextSettingsGesture() {
   RenderLock lock(*this);
   if (!pageRendered.load(std::memory_order_acquire) || hasReadingOverlay()) return bottom || button;
   if (tap && !readerMenuTapAllowed(x, y)) return false;
-  if (button || tap || (bottom && trigger == readertext::MenuTrigger::SwipeUp)) {
+  // Without a Home key the sheet's Go Home row is the only way out of a book, so
+  // the bottom edge always opens it. Hold Home, for one, cannot.
+  if (button || tap || (bottom && (trigger == readertext::MenuTrigger::SwipeUp || !gpio.hasHomeKey()))) {
     lock.unlock();
     openTextSettings();
     return true;

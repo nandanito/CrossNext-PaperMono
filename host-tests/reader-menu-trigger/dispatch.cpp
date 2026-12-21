@@ -10,6 +10,10 @@ struct Settings {
   bool touchReaderControls = true;
 } settings;
 #define SETTINGS settings
+struct Gpio {
+  bool homeKey = true;
+  bool hasHomeKey() const { return homeKey; }
+} gpio;
 struct RenderLock {
   static inline int held = 0;
   bool owned = true;
@@ -103,6 +107,16 @@ int main() {
     settings.touchReaderControls = false;
     assert(!reader.handleReaderTextSettingsGesture() && reader.opened == before + 1);
     settings.touchReaderControls = true;
+  }
+  // Without a Home key the bottom edge must open the sheet for every trigger,
+  // or there is no way out of a book.
+  reader.mappedInput = {};
+  reader.mappedInput.edge = true;
+  gpio.homeKey = false;
+  for (uint8_t mode = 0; mode < uint8_t(readertext::MenuTrigger::Count); ++mode) {
+    settings.readerTextTrigger = mode;
+    const int before = reader.opened;
+    assert(reader.handleReaderTextSettingsGesture() && reader.opened == before + 1);
   }
   std::puts(
       "Production reader dispatch: swipe default, selected center, links, disabled touch, dedicated key, overlay and "
