@@ -102,7 +102,7 @@ are preserved when installing this firmware.
 Use a FAT32 or exFAT card (MBR) with a book and saved game data. Before flashing,
 back up the existing firmware and retain the card's contents.
 
-Checked on a PaperMono so far (2026-10-28): the USB install, the card mount,
+Checked on a PaperMono so far (2026-10-28, before CrossNext 2.x): the USB install, the card mount,
 opening a book, turning pages and leaving a book through **More → Go Home**.
 
 1. Boot without a serial monitor; check the Home screen, card mount and available PSRAM.

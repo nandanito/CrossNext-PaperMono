@@ -1,0 +1,6 @@
+# Upstream CrossNext commits some files with CRLF. Store text as LF here, so
+# scripts run on macOS and Linux and later merges compare content only.
+* text=auto
+
+# Keep dependency patches applicable to LF archive sources on every host.
+scripts/sdfat_patches/*.patch text eol=lf

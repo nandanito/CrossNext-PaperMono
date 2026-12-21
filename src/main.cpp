@@ -1,8 +1,10 @@
 #include <Arduino.h>
+#include <BlePageTurner.h>
 #include <BoardConfig.h>
 #include <Epub.h>
 #include <FontCacheManager.h>
 #include <FontDecompressor.h>
+#include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <HalClock.h>
 #include <HalDisplay.h>
@@ -20,11 +22,20 @@
 #include <VectorFontSupport.h>
 #include <WiFi.h>
 #include <XteinkDetect.h>
-#include <builtinFonts/all.h>
+#include <builtinFonts/notosans_8_regular.h>
+#include <builtinFonts/ubuntu_10_bold.h>
+#include <builtinFonts/ubuntu_10_regular.h>
+#include <builtinFonts/ubuntu_12_bold.h>
+#include <builtinFonts/ubuntu_12_regular.h>
 #include <driver/gpio.h>
 #include <esp_sntp.h>
+#ifndef SIMULATOR
+#include <esp_timer.h>
+#endif
 #include <soc/soc_caps.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include "CrossPointSettings.h"
@@ -41,11 +52,16 @@
 #include "WifiCredentialStore.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#include "activities/boot_sleep/SleepActivity.h"
 #include "activities/settings/SdFirmwareUpdateActivity.h"
 #include "apps_local/Shelf.h"
+#include "apps_local/bookorbit/BookOrbit.h"
+#include "apps_local/power/FrontlightSchedule.h"
 #include "apps_local/power/PowerButtonPolicy.h"
 #include "apps_local/power/PowerMenuActivity.h"
 #include "apps_local/powerprobe/PowerProbe.h"
+#include "apps_local/ui/RemoteBindingActions.h"
+#include "apps_local/ui/RemoteShortcutChoices.h"
 #include "apps_local/words/DictionaryDefaults.h"
 
 // How long the device sleeps before waking itself, in microseconds. 0 means
@@ -109,6 +125,7 @@ FontDecompressor fontDecompressor;
 SdCardFontSystem sdFontSystem;
 FontCacheManager fontCacheManager(renderer.getFontMap(), renderer.getSdCardFonts(), renderer.getTtfFonts());
 static unsigned long allowSleepAt = 0;
+static unsigned long lastActivityTime = 0;
 static unsigned long lastX4ProPowerClickAt = 0;
 
 namespace {
@@ -121,34 +138,6 @@ constexpr unsigned long X4PRO_POWER_CLICK_MAX_HOLD_MS = 300;
 static bool wakePowerReleasePending = false;
 
 // Fonts
-EpdFont notoserif14RegularFont(&notoserif_14_regular);
-EpdFont notoserif14BoldFont(&notoserif_14_bold);
-EpdFont notoserif14ItalicFont(&notoserif_14_italic);
-EpdFont notoserif14BoldItalicFont(&notoserif_14_bolditalic);
-EpdFontFamily notoserif14FontFamily(&notoserif14RegularFont, &notoserif14BoldFont, &notoserif14ItalicFont,
-                                    &notoserif14BoldItalicFont);
-#ifndef OMIT_FONTS
-EpdFont notoserif12RegularFont(&notoserif_12_regular);
-EpdFont notoserif12BoldFont(&notoserif_12_bold);
-EpdFont notoserif12ItalicFont(&notoserif_12_italic);
-EpdFont notoserif12BoldItalicFont(&notoserif_12_bolditalic);
-EpdFontFamily notoserif12FontFamily(&notoserif12RegularFont, &notoserif12BoldFont, &notoserif12ItalicFont,
-                                    &notoserif12BoldItalicFont);
-EpdFont notoserif16RegularFont(&notoserif_16_regular);
-EpdFont notoserif16BoldFont(&notoserif_16_bold);
-EpdFont notoserif16ItalicFont(&notoserif_16_italic);
-EpdFont notoserif16BoldItalicFont(&notoserif_16_bolditalic);
-EpdFontFamily notoserif16FontFamily(&notoserif16RegularFont, &notoserif16BoldFont, &notoserif16ItalicFont,
-                                    &notoserif16BoldItalicFont);
-EpdFont notoserif18RegularFont(&notoserif_18_regular);
-EpdFont notoserif18BoldFont(&notoserif_18_bold);
-EpdFont notoserif18ItalicFont(&notoserif_18_italic);
-EpdFont notoserif18BoldItalicFont(&notoserif_18_bolditalic);
-EpdFontFamily notoserif18FontFamily(&notoserif18RegularFont, &notoserif18BoldFont, &notoserif18ItalicFont,
-                                    &notoserif18BoldItalicFont);
-
-#endif  // OMIT_FONTS
-
 EpdFont smallFont(&notosans_8_regular);
 EpdFontFamily smallFontFamily(&smallFont);
 
@@ -218,11 +207,11 @@ static bool finishWifiSessionWithoutRestart() {
 // as the user left it. SETTINGS.frontlightOn is the saved preference and
 // legitimately diverges from the live state (a wake with Restore Light on Wake
 // off leaves the light off while the saved "was on" preference is kept), so
-// carry the live state across the reboot instead of re-deriving it from
-// settings. Cleared with the magic in setup().
+// carry the manual live state across the reboot instead of re-deriving it
+// from settings. The frontlight schedule applies again after setup.
 static void armSilentReboot(const uint32_t target) {
   silentRebootTarget = target;
-  silentRebootPayload = Frontlight.isOn() ? SILENT_REBOOT_LIGHT_ON : 0;
+  silentRebootPayload = frontlightschedule::powerForRestart() ? SILENT_REBOOT_LIGHT_ON : 0;
   silentRebootMagic = SILENT_REBOOT_MAGIC;
 }
 
@@ -244,7 +233,7 @@ static void silentRestartTo(const uint32_t target, const char* targetName) {
   // through to the new activity. On Home, Select on the default
   // selectorIndex=0 opens the most-recent book, looking like a trampoline back
   // to the reader they just exited.
-  GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+  GUI.drawLoadingScreen(renderer, tr(STR_LOADING_POPUP));
   delay(50);
   ESP.restart();
 }
@@ -254,6 +243,19 @@ void silentRestart() { silentRestartTo(SILENT_REBOOT_TARGET_HOME, "home"); }
 void silentRestartToReader() { silentRestartTo(SILENT_REBOOT_TARGET_READER, "reader"); }
 
 void silentRestartToSettings() { silentRestartTo(SILENT_REBOOT_TARGET_SETTINGS, "settings"); }
+
+void restartToSettingsAfterLanguageChange() {
+  if (deepSleepInProgress) return;
+  armSilentReboot(SILENT_REBOOT_TARGET_SETTINGS);
+  GUI.drawLoadingScreen(renderer, tr(STR_LOADING_POPUP));
+  delay(50);
+#ifdef __EMSCRIPTEN__
+  extern void requestBrowserRestart();
+  requestBrowserRestart();
+#else
+  ESP.restart();
+#endif
+}
 
 void silentRestartToJoinNetwork() {
   if (deepSleepInProgress) return;
@@ -265,7 +267,7 @@ void silentRestartToJoinNetwork() {
 #endif
   armSilentReboot(SILENT_REBOOT_TARGET_JOIN_NETWORK);
   LOG_DBG("MAIN", "Silent restart (target=join-network)");
-  GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+  GUI.drawLoadingScreen(renderer, tr(STR_LOADING_POPUP));
   delay(50);
   ESP.restart();
 }
@@ -274,7 +276,7 @@ void restartToHomeAfterStorageHandoff() {
   if (deepSleepInProgress) return;  // sleeping supersedes the storage handoff reboot
   armSilentReboot(SILENT_REBOOT_TARGET_HOME);
   LOG_DBG("MAIN", "Restart after storage handoff (target=home)");
-  GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+  GUI.drawLoadingScreen(renderer, tr(STR_LOADING_POPUP));
   delay(50);
   handoffUsbOtgToSerialJtag();
   ESP.restart();
@@ -284,7 +286,7 @@ void restartToAppAfterStorageHandoff() {
   if (deepSleepInProgress) return;  // sleeping supersedes the storage handoff reboot
   armSilentReboot(SILENT_REBOOT_TARGET_APP);
   LOG_DBG("MAIN", "Restart after storage handoff (target=app)");
-  GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+  GUI.drawLoadingScreen(renderer, tr(STR_LOADING_POPUP));
   delay(50);
   handoffUsbOtgToSerialJtag();
   ESP.restart();
@@ -294,6 +296,7 @@ void toggleFrontlight() {
   if (!Frontlight.present()) return;
   const bool lightOn = !Frontlight.isOn();
   Frontlight.setOn(lightOn);
+  frontlightschedule::noteManual(frontlightschedule::Power);
   SETTINGS.frontlightOn = lightOn ? 1 : 0;
   SETTINGS.saveToFile();
   LOG_INF("LIGHT", "Frontlight toggled %s", lightOn ? "on" : "off");
@@ -302,18 +305,73 @@ void toggleFrontlight() {
 void toggleWarmFrontlight() {
   if (!Frontlight.hasColorTemperature()) return;
   const auto current = Frontlight.warmth();
-  if (current) SETTINGS.frontlightWarmthMemory = current;
+  if (current) SETTINGS.frontlightWarmthMemory = frontlightschedule::manualWarmthMemory(current);
   const auto next = sideToggledWarmth(Frontlight.isOn(), current, SETTINGS.frontlightWarmthMemory);
   Frontlight.setWarmth(next);
+  frontlightschedule::noteManual(frontlightschedule::Warmth);
   if (next && !Frontlight.isOn()) {
-    if (!Frontlight.brightness()) Frontlight.setBrightness(5);
+    if (!Frontlight.brightness()) {
+      Frontlight.setBrightness(5);
+      frontlightschedule::noteManual(frontlightschedule::Brightness);
+    }
     Frontlight.setOn(true);
+    frontlightschedule::noteManual(frontlightschedule::Power);
   }
-  SETTINGS.frontlightWarmth = next;
-  SETTINGS.frontlightBrightness = Frontlight.brightness();
-  SETTINGS.frontlightOn = Frontlight.isOn() ? 1 : 0;
+  const auto manual = frontlightschedule::manualLevels();
+  SETTINGS.frontlightWarmth = manual.warmth;
+  SETTINGS.frontlightBrightness = manual.brightness;
+  SETTINGS.frontlightOn = manual.on ? 1 : 0;
   SETTINGS.saveToFile();
 }
+
+namespace {
+bool edgeLightDirty = false;
+uint32_t edgeLightChangedAt = 0;
+void saveEdgeLight(bool force = false) {
+  if (edgeLightDirty && (force || millis() - edgeLightChangedAt >= 1500)) {
+    edgeLightDirty = !SETTINGS.saveToFile();
+    edgeLightChangedAt = millis();
+  }
+}
+void applyEdgeLight(edgelight::Event event) {
+  if (event.action == edgelight::Action::None || !Frontlight.present()) return;
+  const bool brightness = event.action == edgelight::Action::Brightness;
+  if (!brightness && !Frontlight.hasColorTemperature()) return;
+  const int previous = brightness ? (Frontlight.isOn() ? Frontlight.brightness() : 0) : Frontlight.warmth();
+  const int next = std::clamp(previous + event.step, 0, 100);
+  if (previous == next) return;
+  if (brightness) {
+    if (next) {
+      Frontlight.setBrightness(next);
+      frontlightschedule::noteManual(frontlightschedule::Brightness);
+    }
+    if (Frontlight.isOn() != (next > 0)) {
+      Frontlight.setOn(next > 0);
+      frontlightschedule::noteManual(frontlightschedule::Power);
+    }
+  } else {
+    Frontlight.setWarmth(next);
+    frontlightschedule::noteManual(frontlightschedule::Warmth);
+    if (next) {
+      SETTINGS.frontlightWarmthMemory = next;
+      if (!Frontlight.brightness()) {
+        Frontlight.setBrightness(5);
+        frontlightschedule::noteManual(frontlightschedule::Brightness);
+      }
+      if (!Frontlight.isOn()) {
+        Frontlight.setOn(true);
+        frontlightschedule::noteManual(frontlightschedule::Power);
+      }
+    }
+  }
+  const auto manual = frontlightschedule::manualLevels();
+  SETTINGS.frontlightBrightness = manual.brightness;
+  SETTINGS.frontlightWarmth = manual.warmth;
+  SETTINGS.frontlightOn = manual.on;
+  edgeLightDirty = true;
+  edgeLightChangedAt = millis();
+}
+}  // namespace
 
 bool handleX4ProFrontlightDoubleClick() {
   if (!BoardConfig::isX4Pro() || !SETTINGS.doubleClickPwrLight || !gpio.wasReleased(HalGPIO::BTN_POWER)) {
@@ -336,6 +394,178 @@ bool handleX4ProFrontlightDoubleClick() {
   return true;
 }
 
+static bool openShelfShortcut(const char* title) {
+  if (!title || !*title) return false;
+  for (int folder = 0; folder < shelf::folderCount(); ++folder) {
+    const auto& choices = shelf::folders()[folder];
+    for (int item = 0; item < choices.count; ++item) {
+      if (std::strcmp(choices.items[item].title, title) == 0)
+        return shelf::openItem(folder, item, renderer, mappedInputManager, shelf::LaunchOrigin::Home);
+    }
+  }
+  return false;
+}
+
+namespace pageturner {
+std::atomic<bool> holdsCpu{false};
+
+bleturner::Heap heap() {
+  const auto h = HalMemory::getInternalHeap();
+  return {h.freeBytes, h.largestBlockBytes};
+}
+
+// Runs on the radio's start task. Only TRIES the render lock: the render task can hold it through a
+// chapter build that is waiting for this very radio.
+bool releaseCaches() {
+  RenderLock lock(RenderLock::Mode::Try);
+  if (!lock.ownsLock()) return false;
+  fontCacheManager.releaseSdFontCaches();
+  return true;
+}
+
+bool dispatchShortcut(const uint8_t action, const char* title = "") {
+  if (!activityManager.isRemoteControlShown()) return false;
+  if (!remoteshortcuts::choice(action)) return false;
+  if (action == uint8_t(SideButtonAction::Navigation))
+    return activityManager.isReaderActivity() ? activityManager.remoteTurn(true, false)
+                                              : activityManager.remoteClick(RemoteButton::Next);
+  if (action == uint8_t(remoteshortcuts::Extra::Previous))
+    return activityManager.isReaderActivity() ? activityManager.remoteTurn(false, false)
+                                              : activityManager.remoteClick(RemoteButton::Previous);
+  if (RenderLock::peek()) return false;
+  activityManager.cancelPendingRemoteTurns();
+  if (action == uint8_t(SideButtonAction::ReaderMenu)) return activityManager.remoteShortcut(true);
+  if (action >= uint8_t(remoteshortcuts::Extra::Previous)) {
+    using Extra = remoteshortcuts::Extra;
+    switch (static_cast<Extra>(action)) {
+      case Extra::Previous:
+        return activityManager.isReaderActivity() ? activityManager.remoteTurn(false, false)
+                                                  : activityManager.remoteClick(RemoteButton::Previous);
+      case Extra::Back:
+        return activityManager.remoteClick(RemoteButton::Back);
+      case Extra::Library:
+        if (!mappedInputManager.claimRemoteCommand()) return false;
+        activityManager.goToLibrary();
+        return true;
+      case Extra::Files:
+        if (!mappedInputManager.claimRemoteCommand()) return false;
+        activityManager.goToFileBrowser("/");
+        return true;
+      case Extra::Settings:
+        if (!mappedInputManager.claimRemoteCommand()) return false;
+        activityManager.goToSettings();
+        return true;
+      case Extra::BrightnessUp:
+      case Extra::BrightnessDown:
+        if (!Frontlight.present()) return false;
+        if (!mappedInputManager.claimRemoteCommand()) return false;
+        applyEdgeLight({edgelight::Action::Brightness,
+                        static_cast<int8_t>(static_cast<Extra>(action) == Extra::BrightnessUp ? 5 : -5)});
+        return true;
+    }
+    return false;
+  }
+  const auto target = static_cast<SideButtonAction>(action);
+  if (!mappedInputManager.injectRemoteAction(target)) return false;
+  if (target == SideButtonAction::OpenShortcut) {
+    mappedInputManager.resetHomeButtonInput();
+    return openShelfShortcut(title);
+  }
+  return true;
+}
+
+bool dispatch(const bleturner::Action action) {
+  switch (action) {
+    case bleturner::Action::NextPage:
+      return activityManager.remoteTurn(true, false);
+    case bleturner::Action::PrevPage:
+      return activityManager.remoteTurn(false, false);
+    case bleturner::Action::NextChapter:
+      return activityManager.remoteTurn(true, true);
+    case bleturner::Action::PrevChapter:
+      return activityManager.remoteTurn(false, true);
+    case bleturner::Action::Confirm:
+      return activityManager.remoteClick(RemoteButton::Confirm);
+    case bleturner::Action::Back:
+      return activityManager.remoteClick(RemoteButton::Back);
+    case bleturner::Action::SideLeft:
+      return activityManager.remoteClick(RemoteButton::SideLeft);
+    case bleturner::Action::SideRight:
+      return activityManager.remoteClick(RemoteButton::SideRight);
+    case bleturner::Action::Power:
+      return activityManager.remoteClick(RemoteButton::Power);
+    case bleturner::Action::Shortcut1:
+    case bleturner::Action::Shortcut2: {
+      if (!activityManager.isRemoteControlShown() || RenderLock::peek()) return false;
+      const auto peer = bleturner::linked();
+      const auto* table = bleturner::tableFor(SETTINGS.ble.remotes, SETTINGS.ble.remoteCount, peer.addr, peer.name);
+      if (!table) return false;
+      const auto& shortcut = table->shortcuts[action == bleturner::Action::Shortcut1 ? 0 : 1];
+      return dispatchShortcut(shortcut.action, shortcut.title);
+    }
+    case bleturner::Action::ReaderMenu:
+      return activityManager.remoteShortcut(true);
+    case bleturner::Action::SaveQuote:
+      return activityManager.remoteShortcut(false);
+    case bleturner::Action::Advance:
+    case bleturner::Action::Previous:
+    case bleturner::Action::Bookmark:
+    case bleturner::Action::Sync:
+    case bleturner::Action::ToggleFrontlight:
+    case bleturner::Action::ToggleWarmth:
+    case bleturner::Action::Refresh:
+    case bleturner::Action::Home:
+    case bleturner::Action::Library:
+    case bleturner::Action::Files:
+    case bleturner::Action::Settings:
+    case bleturner::Action::BrightnessUp:
+    case bleturner::Action::BrightnessDown:
+    case bleturner::Action::Sleep:
+    case bleturner::Action::Touch:
+    case bleturner::Action::Disabled:
+      return dispatchShortcut(remotebindings::hostAction(action));
+    case bleturner::Action::None:
+      return false;
+  }
+  return false;
+}
+
+bool deliver(const bleturner::Action action) {
+  if (mappedInputManager.hasRemoteClick()) return false;
+  const bool acted = dispatch(action);
+  if (acted) mappedInputManager.claimRemoteFrame();
+  return acted;
+}
+
+bool yieldForRadio() {
+  return activityManager.remoteRadioReady();
+}  // defer the radio while a chapter parser owns the heap
+bool radioReserved() { return WiFi.getMode() != WIFI_MODE_NULL || devmode::inhibitsSleep(); }
+void restartIntoBook() { silentRestartToReader(); }
+
+// The radio needs a steady clock while it is up or changing state.
+void holdFullSpeed(const bool hold) {
+  holdsCpu.store(hold);
+  if (hold) powerManager.setPowerSaving(false);
+}
+
+void log(const bool error, const char* format, va_list args) {
+#ifdef ENABLE_SERIAL_LOG
+  if (!error && LOG_LEVEL < 1) return;
+  char line[160];
+  vsnprintf(line, sizeof(line), format, args);
+  logPrintf(error ? "ERR" : "INF", "BLE", "%s", line);
+#else
+  (void)error;
+  (void)format;
+  (void)args;
+#endif
+}
+
+const bleturner::Host host{heap,          releaseCaches, deliver, yieldForRadio, radioReserved, restartIntoBook,
+                           holdFullSpeed, log,           nullptr};
+}  // namespace pageturner
+
 constexpr char SLEEP_FRAME_FILE[] = "/.crosspoint/sleep_frame.bin";
 
 static void saveSleepFrameBuffer() {
@@ -345,13 +575,14 @@ static void saveSleepFrameBuffer() {
   file.close();
 }
 
-static bool loadSleepFrameBuffer() {
+static bool loadSleepFrameBuffer(bool restorePixels) {
   HalFile file;
   if (!Storage.openFileForRead("SLP", SLEEP_FRAME_FILE, file)) return false;
   const size_t bufferSize = display.getBufferSize();
-  const size_t bytesRead = file.read(display.getFrameBuffer(), bufferSize);
+  const bool valid =
+      file.size() == bufferSize && (!restorePixels || file.read(display.getFrameBuffer(), bufferSize) == bufferSize);
   file.close();
-  if (bytesRead != bufferSize) {
+  if (!valid) {
     Storage.remove(SLEEP_FRAME_FILE);
     return false;
   }
@@ -387,10 +618,6 @@ CROSSPLAY_SLEEP_NORETURN static void startDeepSleepArmed(const uint64_t timerMic
 // either way. Deferrable events already queued (reader.exit) ride along in
 // the same drain.
 static void deliverSleepPluginEvents() {
-  // Activity-owned state must be queued before sleep.enter and before this
-  // same-sleep drain. The hook is idempotent with ordinary activity teardown.
-  activityManager.prepareForSleep();
-
   // Sleeping straight out of a book is the common flow, but the reader's own
   // reader.exit only fires later, inside goToSleep() — after this drain. Carry
   // the book and progress on sleep.enter itself so a sync handler bound to it
@@ -417,6 +644,7 @@ static void deliverSleepPluginEvents() {
   const auto cred = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
   if (!cred) return;
 
+  // Quick Resume and transparent sleep retain the outgoing framebuffer.
   GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
   WiFi.mode(WIFI_STA);
   WiFi.begin(cred->ssid.c_str(), cred->password.c_str());
@@ -432,20 +660,138 @@ static void deliverSleepPluginEvents() {
   }
 }
 
+// An in-flight BookOrbit request shares the power-button poll with the join.
+static constexpr uint32_t BOOK_ORBIT_SLEEP_TIMEOUT_MS = 21000;
+static bool bookOrbitWakeRequested = false;
+static bool bookOrbitPowerReleased = false;
+static unsigned long bookOrbitSleepStarted = 0;
+
+#ifndef SIMULATOR
+// Keep sampling while the networking library is blocked in DNS or TCP.
+static std::atomic_bool bookOrbitPowerLatched{false};
+static bool bookOrbitTimerReleased = false;
+static uint8_t bookOrbitPowerSamples = 0;
+
+static void sampleBookOrbitPower(void*) {
+  if (!gpio.isPowerButtonPhysicallyPressed()) {
+    bookOrbitPowerSamples = 0;
+    bookOrbitTimerReleased = true;
+  } else if (bookOrbitTimerReleased && ++bookOrbitPowerSamples >= 2) {
+    bookOrbitPowerLatched.store(true, std::memory_order_relaxed);
+    bookOrbitTimerReleased = false;
+  }
+}
+
+static esp_timer_handle_t startBookOrbitPowerSampler() {
+  bookOrbitPowerLatched.store(false, std::memory_order_relaxed);
+  bookOrbitTimerReleased = !gpio.isPowerButtonPhysicallyPressed();
+  bookOrbitPowerSamples = 0;
+  esp_timer_create_args_t args{};
+  args.callback = sampleBookOrbitPower;
+  args.dispatch_method = ESP_TIMER_TASK;
+  args.name = "bookorbit-wake";
+  esp_timer_handle_t timer = nullptr;
+  if (esp_timer_create(&args, &timer) != ESP_OK) {
+    LOG_ERR("ORBIT", "Could not create power sampler");
+    return nullptr;
+  }
+  if (esp_timer_start_periodic(timer, 10000) == ESP_OK) return timer;
+  LOG_ERR("ORBIT", "Could not start power sampler");
+  esp_timer_delete(timer);
+  return nullptr;
+}
+#endif
+
+static bool cancelBookOrbitSleepSync() {
+#ifndef SIMULATOR
+  if (bookOrbitPowerLatched.load(std::memory_order_relaxed)) bookOrbitWakeRequested = true;
+#endif
+  gpio.update();
+  const bool pressed = gpio.isPressed(HalGPIO::BTN_POWER);
+  if (!pressed) bookOrbitPowerReleased = true;
+  if (pressed && bookOrbitPowerReleased) bookOrbitWakeRequested = true;
+  return bookOrbitWakeRequested || millis() - bookOrbitSleepStarted >= BOOK_ORBIT_SLEEP_TIMEOUT_MS;
+}
+
+struct BookOrbitSleepPreview {
+  bool fromTimeout;
+  std::unique_ptr<SleepActivity> screen;
+};
+
+static void showBookOrbitSleepProgress(void* context, const Epub& book) {
+  auto& preview = *static_cast<BookOrbitSleepPreview*>(context);
+  auto screen = makeUniqueNoThrow<SleepActivity>(renderer, mappedInputManager, preview.fromTimeout);
+  if (screen && activityManager.showBookOrbitSleepPreview(*screen, book)) preview.screen = std::move(screen);
+  bookOrbitSleepStarted = millis();
+}
+
 // Enter deep sleep mode
 // `unattended` says the device woke itself and nobody ever saw a UI: it
 // repaints the sleep screen and re-arms, and touches no state that belongs
 // to the user's own sleep. See the block at the top.
-void enterDeepSleep(bool fromTimeout = false, bool unattended = false) {
+void enterDeepSleep(bool fromTimeout = false, bool unattended = false, bool poweringOff = false) {
+  saveEdgeLight(true);
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
 
   // Sleep may end in a power-off (battery death, latch); persist the clock
   // floor now so a later cold boot resumes from it.
   trustedtime::note();
 
+  const bool maySyncBook = !unattended && !poweringOff && activityManager.isReaderActivity() &&
+                           bookorbit::Store::get().syncOnSleep && bookorbit::Store::get().configured() &&
+                           powerManager.getBatteryPercentage() >= 10;
+  BookOrbitSleepPreview preview{fromTimeout, nullptr};
+  const auto bluetoothBeforeSleep = maySyncBook ? bleturner::status() : bleturner::Status{};
+  const bool reconnectBluetooth =
+      bluetoothBeforeSleep.running || bluetoothBeforeSleep.starting || bluetoothBeforeSleep.connecting;
+  if (maySyncBook) {
+    bookOrbitWakeRequested = false;
+    bookOrbitPowerReleased = !gpio.isPressed(HalGPIO::BTN_POWER);
+    bookOrbitSleepStarted = millis();
+  }
+#ifndef SIMULATOR
+  const auto timer = maySyncBook ? startBookOrbitPowerSampler() : nullptr;
+#endif
+  if (maySyncBook) Frontlight.setSleepPreview(true);
+  if (!unattended && bleturner::status().connected) {
+    RenderLock lock;
+    bleturner::rememberLinkedRemote();
+  }
+  const bool bluetoothStopped = bleturner::beforeSleep(2000);
+  if (!bluetoothStopped) LOG_ERR("BLE", "Radio stop timed out before sleep");
+  if (!unattended && bleturner::hasPendingRemoteSelectionSave() && SETTINGS.saveToFile(true))
+    bleturner::remoteSelectionSaved();
+
+  if (maySyncBook) {
+    if (bluetoothStopped && !cancelBookOrbitSleepSync())
+      activityManager.syncBookOrbitBeforeSleep({cancelBookOrbitSleepSync, showBookOrbitSleepProgress, &preview});
+    cancelBookOrbitSleepSync();
+    if (!bookOrbitWakeRequested && preview.screen) activityManager.hideBookOrbitSleepPopup(*preview.screen);
+#ifndef SIMULATOR
+    if (timer) {
+      esp_timer_stop(timer);
+      esp_timer_delete(timer);
+    }
+#endif
+    cancelBookOrbitSleepSync();
+    if (bookOrbitWakeRequested) {
+      if (preview.screen) activityManager.cancelBookOrbitSleepPreview(*preview.screen);
+      Frontlight.setSleepPreview(false);
+      lastActivityTime = millis();
+      allowSleepAt = lastActivityTime + 1500;
+      wakePowerReleasePending = true;
+      if (reconnectBluetooth) bleturner::requestConnect();
+      activityManager.requestUpdate(true);
+      return;
+    }
+  }
+
   // Plugin events belong to a person's sleep. An unattended one has no
   // activity to prepare and nobody reading, and no network work is required.
-  if (!unattended) deliverSleepPluginEvents();
+  if (!unattended) {
+    activityManager.prepareForSleep();
+    if (bluetoothStopped) deliverSleepPluginEvents();
+  }
 
   // An unattended sleep captures NOTHING. It is the tail of a boot nobody
   // asked for, running with no activity ever created, so every question below
@@ -469,13 +815,15 @@ void enterDeepSleep(bool fromTimeout = false, bool unattended = false) {
 
     // Before goToSleep() replaces the activity: after it, the thing on screen is
     // the sleep screen and the shelf can no longer tell what the user was doing.
-    shelf::rememberForWake(activityManager.currentActivityName());
+    const char* shelfActivity =
+        activityManager.hasParentActivityNamed("Focus") ? "Focus" : activityManager.currentActivityName();
+    shelf::rememberForWake(shelfActivity);
   }
 
   // Commit to sleeping before goToSleep() runs the outgoing activity's onExit():
   // a WiFi activity would otherwise silentRestart() here and reboot instead.
   deepSleepInProgress = true;
-  activityManager.goToSleep(fromTimeout);
+  activityManager.goToSleep(fromTimeout, std::move(preview.screen));
 
   if (isQuickResumeSleep) {
     saveSleepFrameBuffer();
@@ -527,13 +875,6 @@ void setupDisplayAndFonts(bool seamless = false) {
   }
   fontCacheManager.setFontDecompressor(&fontDecompressor);
   renderer.setFontCacheManager(&fontCacheManager);
-  renderer.insertFont(NOTOSERIF_14_FONT_ID, notoserif14FontFamily);
-#ifndef OMIT_FONTS
-  renderer.insertFont(NOTOSERIF_12_FONT_ID, notoserif12FontFamily);
-  renderer.insertFont(NOTOSERIF_16_FONT_ID, notoserif16FontFamily);
-  renderer.insertFont(NOTOSERIF_18_FONT_ID, notoserif18FontFamily);
-
-#endif  // OMIT_FONTS
   renderer.insertFont(UI_10_FONT_ID, ui10FontFamily);
   renderer.insertFont(UI_12_FONT_ID, ui12FontFamily);
   renderer.insertFont(SMALL_FONT_ID, smallFontFamily);
@@ -673,6 +1014,7 @@ void setup() {
     SETTINGS.readerMenuStyle = CrossPointSettings::READER_MENU_TOOLBAR;
   }
   SETTINGS.loadFromFile();
+  bleturner::begin(pageturner::host, SETTINGS.ble);
   // After checkPanic() so the panic record is still there to read, and after
   // the settings so the toggle is known; reads one card file, never the radio.
   // Upstream moved SETTINGS.loadFromFile()
@@ -683,6 +1025,7 @@ void setup() {
   // UTC-offset setting on first boot after the update).
   timezones::applyToClock();
   I18N.setLanguage(static_cast<Language>(SETTINGS.language));
+  if (SETTINGS.languagePack[0]) I18N.loadLanguagePack(SETTINGS.languagePack);
   if (dictionarydefaults::apply(SETTINGS)) SETTINGS.saveToFile();
   UITheme::getInstance().reload();
   ButtonNavigator::setMappedInputManager(mappedInputManager);
@@ -814,6 +1157,7 @@ void setup() {
     enterDeepSleep(/*fromTimeout=*/false, /*unattended=*/true);
     return;  // startDeepSleepArmed() does not return; this is for the reader
   }
+  frontlightschedule::poll();
 
   // First serial output only here to avoid timing inconsistencies for power button press duration verification
   LOG_DBG("MAIN", "Starting CrossNext version " CROSSPOINT_VERSION);
@@ -843,7 +1187,7 @@ void setup() {
       // us in a splashless-with-no-frame loop on the next boot.
       APP_STATE.showBootScreen = true;
       APP_STATE.saveToFile();
-      if (Storage.exists(SLEEP_FRAME_FILE) && loadSleepFrameBuffer()) {
+      if (loadSleepFrameBuffer(gpio.deviceIsX3())) {
         if (gpio.deviceIsX3()) {
           // begin() clears the X3 controller RAM, so restore the saved frame as
           // the baseline for the first reader paint without refreshing the panel.
@@ -907,7 +1251,12 @@ void setup() {
     APP_STATE.openEpubPath = "";
     APP_STATE.readerActivityLoadCount++;
     APP_STATE.saveToFile();
-    activityManager.goToReader(path, allowFastInitialReaderRefresh);
+    bool bookOrbitWakeSync = false;
+    if (resume == BootResume::SplashlessWake && FsHelpers::hasEpubExtension(std::string_view{path})) {
+      const auto& account = bookorbit::Store::get();
+      bookOrbitWakeSync = account.syncOnWake && account.configured() && powerManager.getBatteryPercentage() >= 10;
+    }
+    activityManager.goToReader(path, allowFastInitialReaderRefresh, bookOrbitWakeSync);
   }
 
   if (resume == BootResume::Silent) {
@@ -931,7 +1280,8 @@ void setup() {
   // credentials are both files on the card) and boot must not wait on an AP.
   devmode::begin();
 
-  allowSleepAt = millis() + 2000;
+  lastActivityTime = millis();
+  allowSleepAt = lastActivityTime + 2000;
 }
 
 #if defined(SIMULATOR)
@@ -986,7 +1336,31 @@ void loop() {
 #endif
 
   gpio.setSharedConfirmPowerShortPressEmitsPower(SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP);
+  mappedInputManager.setReaderTextContext(activityManager.readerTextInputActive());
   mappedInputManager.update();
+
+  // Bluetooth page turner, before the USB drive's early return: a card handed to USB stops the radio
+  // before anything else.
+  bleturner::Scene scene{};
+  // Home counts only for builds whose radio may start there (the S3 profile, RadioPolicy.h).
+  const bool homeShown = activityManager.isForegroundHomeShown();
+  const bool remoteContext = activityManager.isRemoteReaderContext();
+  scene.where = remoteContext                              ? bleturner::Where::Reader
+                : homeShown                                ? bleturner::Where::Home
+                : activityManager.isRemoteControlContext() ? bleturner::Where::Interface
+                                                           : bleturner::Where::Elsewhere;
+  scene.visit = activityManager.visit();
+  scene.pageShown = activityManager.isRemoteControlShown();
+  scene.passiveRemoteLink = scene.where == bleturner::Where::Elsewhere && activityManager.isPassiveRemoteContext();
+  scene.storageBusy = activityManager.requiresExclusiveStorageLoop();
+  scene.localKey = gpio.wasAnyPressed() || gpio.wasAnyReleased() || gpio.wasTouchActivity();
+  scene.wifiOn = WiFi.getMode() != WIFI_MODE_NULL;
+  if (scene.localKey) activityManager.cancelPendingRemoteTurns();
+  const bool remoteActed = bleturner::tick(scene);
+  if (remoteActed && SETTINGS.ble.peerAddr[0] == '\0') {
+    RenderLock lock(RenderLock::Mode::Try);
+    if (lock.ownsLock()) bleturner::rememberLinkedRemote();
+  }
 
   if (activityManager.requiresExclusiveStorageLoop()) {
     // USB Drive handed the raw SD card to the host. Do not run screenshots,
@@ -1038,7 +1412,8 @@ void loop() {
     lastMemPrint = millis();
   }
 
-  devmode::update();
+  // A background Wi-Fi join waits until BLE has returned its controller memory.
+  if (!devmode::inhibitsSleep() || bleturner::stopNow(0)) devmode::update();
 
 #if CROSSPOINT_DEV_SERIAL_BRIDGE
   // Dev builds route all serial commands (screenshot included) through the
@@ -1084,25 +1459,33 @@ void loop() {
 #endif
 
   // Check for any user activity (button press or release) or active background work
-  static unsigned long lastActivityTime = millis();
+  applyEdgeLight(mappedInputManager.edgeLightEvent());
+  saveEdgeLight();
+  frontlightschedule::poll();
   // devmode::holdsRadio() counts as activity. Deep sleep on this chip is a full
   // reset, so a sleeping device does not merely idle -- it leaves the network
   // and cannot be woken from it. A development device that disappears after the
   // sleep timeout is not one, and the cost is confined to devices whose owner
   // deliberately switched Developer Mode on.
   if (gpio.wasAnyPressed() || gpio.wasAnyReleased() || gpio.wasTouchActivity() ||
-      mappedInputManager.homeButtonAction() != HomeButtonAction::Ignore || halTiltSensor.hadActivity() ||
+      mappedInputManager.homeButtonAction() != HomeButtonAction::Ignore || halTiltSensor.hadActivity() || remoteActed ||
       activityManager.preventAutoSleep()) {
     lastActivityTime = millis();         // Reset inactivity timer
     powerManager.setPowerSaving(false);  // Restore normal CPU frequency on user activity
   }
 
-  // Let wake continue as soon as its hold has been verified. The release can
-  // arrive after setup, so consume that one input frame rather than making it
-  // a page turn, refresh, or other short power-button action.
-  if (wakePowerReleasePending && !gpio.isPressed(HalGPIO::BTN_POWER)) {
-    wakePowerReleasePending = false;
-    return;
+  // Consume the release of the power gesture that woke the reader.
+  if (wakePowerReleasePending) {
+    if (!gpio.isPressed(HalGPIO::BTN_POWER)) {
+      wakePowerReleasePending = false;
+      if (bookOrbitWakeRequested) {
+        bookOrbitWakeRequested = false;
+        lastActivityTime = millis();
+        allowSleepAt = lastActivityTime + 250;
+      }
+      return;
+    }
+    if (bookOrbitWakeRequested) return;
   }
 
   static bool screenshotButtonsReleased = true;
@@ -1134,6 +1517,7 @@ void loop() {
     const auto powerAction = powermenu::take();
     if (powerAction != powermenu::Action::None) {
       if (powerAction == powermenu::Action::Restart) {
+        saveEdgeLight(true);
         activityManager.prepareForSleep();
         trustedtime::note();
         activityManager.prepareForRestart();
@@ -1142,24 +1526,42 @@ void loop() {
         ESP.restart();
       } else {
         if (powerAction == powermenu::Action::Off) powerManager.requestPowerOff();
-        enterDeepSleep();
+        enterDeepSleep(false, false, powerAction == powermenu::Action::Off);
       }
       return;
     }
     static powermenu::ButtonPolicy powerButton;
-    switch (powerButton.update(gpio.isPressed(HalGPIO::BTN_POWER), gpio.wasReleased(HalGPIO::BTN_POWER),
-                               gpio.getPowerButtonHeldTime(), millis() >= allowSleepAt)) {
-      case powermenu::ButtonAction::Sleep:
+    const auto physicalPress =
+        powerButton.update(gpio.isPressed(HalGPIO::BTN_POWER), gpio.wasReleased(HalGPIO::BTN_POWER),
+                           gpio.getPowerButtonHeldTime(), millis() >= allowSleepAt);
+    const auto press = mappedInputManager.remotePowerClick() && millis() >= allowSleepAt
+                           ? powermenu::ButtonAction::ShortPress
+                           : physicalPress;
+    switch (powermenu::configuredAction(press, SETTINGS.touchPowerShortAction, SETTINGS.touchPowerLongAction)) {
+      case powermenu::PressAction::Sleep:
         enterDeepSleep();
         return;
-      case powermenu::ButtonAction::Menu:
+      case powermenu::PressAction::Menu:
         if (std::strcmp(activityManager.currentActivityName(), "PowerMenu") == 0) break;
         if (auto menu = makeUniqueNoThrow<PowerMenuActivity>(renderer, mappedInputManager))
           activityManager.pushActivity(std::move(menu));
         else
           LOG_ERR("POWER", "OOM: power menu");
         break;
-      case powermenu::ButtonAction::None:
+      case powermenu::PressAction::ToggleLight:
+        toggleFrontlight();
+        break;
+      case powermenu::PressAction::Warmth:
+        toggleWarmFrontlight();
+        break;
+      case powermenu::PressAction::Refresh:
+        mappedInputManager.setGlobalHomeAction(HomeButtonAction::Refresh);
+        break;
+      case powermenu::PressAction::Home:
+        mappedInputManager.setGlobalHomeAction(HomeButtonAction::Home);
+        break;
+      case powermenu::PressAction::Ignore:
+      case powermenu::PressAction::Count:
         break;
     }
   }
@@ -1243,18 +1645,6 @@ void loop() {
     return;
   }
 
-#if FREEINK_DEVICE_PAPERMONO
-  // Paper Mono reports the PMIC power button as a one-tick click, so the held
-  // path above cannot fire. With the default Ignore action, retain the normal
-  // power-button meaning and shut down; explicit alternate bindings still win.
-  if ((SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP ||
-       SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::IGNORE) &&
-      millis() >= allowSleepAt && mappedInputManager.wasReleased(MappedInputManager::Button::Power)) {
-    enterDeepSleep();
-    return;
-  }
-#endif
-
   if (mappedInputManager.sideButtonAction() == SideButtonAction::Sleep && millis() >= allowSleepAt) {
     enterDeepSleep();
     return;
@@ -1267,16 +1657,7 @@ void loop() {
                                   ? side_button::shortcutTarget(mappedInputManager.sideButtonKey())
                                   : nullptr;
   if (shortcutTitle) {
-    bool opened = false;
-    for (int folder = 0; folder < shelf::folderCount() && !opened; ++folder) {
-      const auto& choices = shelf::folders()[folder];
-      for (int item = 0; item < choices.count; ++item) {
-        if (std::strcmp(choices.items[item].title, shortcutTitle) == 0) {
-          opened = shelf::openItem(folder, item, renderer, mappedInputManager, shelf::LaunchOrigin::Home);
-          break;
-        }
-      }
-    }
+    openShelfShortcut(shortcutTitle);
   }
   if (mappedInputManager.homeButtonAction() == HomeButtonAction::ToggleTouchscreen && gpio.hasHomeKey()) {
     SETTINGS.touchScreenLocked = SETTINGS.touchScreenLocked ? 0 : 1;
@@ -1347,6 +1728,7 @@ void loop() {
   std::optional<uint32_t> activityDelay;
   const uint32_t now = millis();
   loopdeadline::Deadline next(now);
+  if (edgeLightDirty) next.after(edgeLightChangedAt, 1500);
   {
     RenderLock lock(RenderLock::Mode::Try);
     if (!lock.ownsLock()) {
@@ -1371,7 +1753,11 @@ void loop() {
 
   const uint32_t idleElapsed = now - uint32_t(lastActivityTime);
   const uint32_t powerSavingAt = activityDelay ? HalPowerManager::IDLE_POWER_SAVING_MS : loopdeadline::LEGACY_IDLE_MS;
-  powerManager.setPowerSaving(idleElapsed >= powerSavingAt);
+  powerManager.setPowerSaving(idleElapsed >= powerSavingAt && !pageturner::holdsCpu.load());
+  if (bleturner::holdsHeap())
+    next.limit(20);
+  else if (SETTINGS.ble.enabled && remoteContext)
+    next.limit(250);
   if (activityDelay) {
     next.limit(*activityDelay);
   } else {

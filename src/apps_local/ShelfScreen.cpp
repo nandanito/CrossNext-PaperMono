@@ -71,6 +71,9 @@ int pageStepClamped(const int page, const int pageCount, const int delta) {
 }
 
 namespace {
+constexpr int kFullSizeIcon = 40;
+constexpr int kVisibilityIconRightMargin = 14;
+
 struct Rows {
   const MenuModel& model;
   char label[96]{};
@@ -82,6 +85,8 @@ struct Rows {
     if (item.toggle) {
       item.icon = fui::bitmapFromIcon(self.model.checks[index] ? extra_checked_32 : extra_unchecked_32);
       item.toggle = false;
+      // Reserve the value slot for the app icon drawn at the right edge.
+      if (self.model.useFullSizeIcons) item.value = "";
     }
     pixelui::copyNatural(self.label, sizeof(self.label), item.label);
     item.label = self.label;
@@ -102,7 +107,7 @@ void buildMenu(toybox::Screen& screen, const MenuModel& model) {
   }
   if (choosing) heading.trailingLabel = kDoneChip;
   if (!choosing) heading.mark = fui::bitmapFromIcon(icon_go_settings_32);
-  pixelui::header(screen.target(), device, heading);
+  pixelui::headerWithSelectedColor(screen.target(), device, heading, model.outputInverted);
   const auto geometry = pixelui::geometry(device);
   backui::publish(heading.back, geometry.back);
   fui::ButtonProps headerHit;
@@ -176,10 +181,11 @@ void buildMenu(toybox::Screen& screen, const MenuModel& model) {
   props.toggleCheckbox = true;
   props.toggleWidth = props.toggleHeight = 32;
   props.scrollIndicator = false;
+  if (choosing && model.useFullSizeIcons) props.valueInset = kFullSizeIcon;
   if (chrome::lightHeader) {
     props.rowHeight = rowHeight();
     props.rowPaddingY = 8;
-    props.iconSize = 30;
+    props.iconSize = model.useFullSizeIcons && !choosing ? kFullSizeIcon : 30;
     props.labelText.font = 1;
     props.labelText.maxLines = 1;
     props.rowStyles.normal.borderWidth = 0;
@@ -190,15 +196,30 @@ void buildMenu(toybox::Screen& screen, const MenuModel& model) {
     props.selectionMarker = fui::SelectionMarker::Underline;
     props.markerThickness = 1;
     fui::list(screen.frame(), screen.body(), props);
-  } else
-    pixelui::list(screen, props);
+  } else {
+    // Shelf rows contain one label and one fixed-size icon. Measure their
+    // shared height once; the SDK still owns drawing and interaction.
+    props = screen.resolveListProps(props);
+    fui::ListItem sample;
+    Rows::provide(&source, 0, sample);
+    const auto rowHeight =
+        fui::measureListRow(screen.target(), screen.frame().assets(), screen.body().width, props, sample).height;
+    fui::list(screen.frame(), screen.body(), props);
+    const auto body = screen.body();
+    const int rows = std::min(model.count, int(body.height) / std::max(1, int(rowHeight)));
+    if (rows)
+      screen.target().stroke(fui::makeRect(body.x, body.y, body.width, rows * rowHeight),
+                             fui::Paint::solid(fui::Color::Black), pixelui::kBorder);
+  }
   if (choosing && model.icons) {
     const auto body = screen.body();
+    const int size = model.useFullSizeIcons ? kFullSizeIcon : 32;
     for (int n = 0; n < model.count; ++n)
       if (model.icons[n]) {
         const bool selected = n == props.selectedIndex;
         screen.target().bitmap(
-            fui::makeRect(body.right() - 46, body.y + n * rowHeight() + (rowHeight() - 32) / 2, 32, 32),
+            fui::makeRect(body.right() - kVisibilityIconRightMargin - size,
+                          body.y + n * rowHeight() + (rowHeight() - size) / 2, size, size),
             fui::bitmapFromIcon(*model.icons[n]), fui::BitmapMode::Contain,
             fui::Paint::solid(selected && !chrome::lightHeader ? fui::Color::White : fui::Color::Black));
       }

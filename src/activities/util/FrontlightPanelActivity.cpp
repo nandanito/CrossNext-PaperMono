@@ -1,5 +1,7 @@
 #include "FrontlightPanelActivity.h"
 
+#include <BlePageTurner.h>
+#include <BoardConfig.h>
 #include <ChromeRegion.h>
 #include <FreeInkUIIcon.h>
 #include <GfxRenderer.h>
@@ -19,8 +21,11 @@
 #include "../reader/ReaderUtils.h"
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
+#include "activities/settings/BleSettingsActivity.h"
+#include "apps_local/power/FrontlightSchedule.h"
 #include "apps_local/power/PowerMenuActivity.h"
 #include "apps_local/ui/PixelMenuTheme.h"
+#include "apps_local/ui/QuickSettingsDirtyRegion.h"
 #include "apps_local/ui/Rotation.h"
 #include "components/UITheme.h"
 #include "components/UIThemeTokens.h"
@@ -46,6 +51,12 @@ uint8_t percentFromPermille(const int16_t permille) {
   if (value > 100) value = 100;
   return static_cast<uint8_t>(value);
 }
+
+bool panelLocalTime(tm& local) {
+  if (halClock.localTime(local) && local.tm_year >= 120) return true;
+  const auto epoch = std::time(nullptr);
+  return epoch > 0 && localtime_r(&epoch, &local) && local.tm_year >= 120;
+}
 }  // namespace
 
 FrontlightPanelActivity::FrontlightPanelActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
@@ -60,6 +71,8 @@ void FrontlightPanelActivity::onEnter() {
   lightOnChanged = false;
   backdropPainted = false;
   lastClockPoll = millis();
+  bluetoothState = bluetoothui::current(SETTINGS.ble);
+  wifiConnected = WiFi.status() == WL_CONNECTED;
 
   resetUi();
   app.on(ACTION_BRIGHTNESS, &FrontlightPanelActivity::onBrightnessEvent, this);
@@ -67,6 +80,7 @@ void FrontlightPanelActivity::onEnter() {
   app.on(ACTION_BRIGHTNESS_STEP, &FrontlightPanelActivity::onBrightnessStepEvent, this);
   app.on(ACTION_WARMTH_STEP, &FrontlightPanelActivity::onWarmthStepEvent, this);
   app.on(ACTION_TILE, &FrontlightPanelActivity::onTileEvent, this);
+  app.on(quickui::OpenSettings, &FrontlightPanelActivity::onSettingsEvent, this);
   app.setScreen(&FrontlightPanelActivity::panelScreen, this);
   requestUpdate();
 }
@@ -75,26 +89,23 @@ void FrontlightPanelActivity::syncLightState(const bool useSavedWarmth) {
   if (useSavedWarmth) rememberedWarmth = std::clamp<int>(SETTINGS.frontlightWarmthMemory, 1, 100);
   brightness = std::max(MIN_BRIGHTNESS, Frontlight.brightness());
   warmth = Frontlight.warmth();
-  if (warmth) rememberedWarmth = warmth;
+  if (warmth) rememberedWarmth = frontlightschedule::manualWarmthMemory(warmth);
   lightOn = Frontlight.isOn() && brightness > 0;
 }
 
 void FrontlightPanelActivity::persistLightSettings() {
   // Global actions and nested panels can change the light while Wi-Fi owns input.
   syncLightState(suspendedForWifi);
-  // brightness/warmth are always restored unconditionally on boot (see
-  // main.cpp), so they never diverge from SETTINGS at onEnter() — comparing
-  // against SETTINGS here only fires on a genuine user change. lightOn has
-  // no such guarantee (see lightOnChanged's declaration), so it's gated on
-  // the user actually having touched it this session instead.
-  const bool changed = SETTINGS.frontlightBrightness != brightness || SETTINGS.frontlightWarmth != warmth ||
+  const auto manual = frontlightschedule::manualLevels();
+  const bool changed = SETTINGS.frontlightBrightness != manual.brightness ||
+                       SETTINGS.frontlightWarmth != manual.warmth ||
                        SETTINGS.frontlightWarmthMemory != rememberedWarmth ||
-                       (lightOnChanged && SETTINGS.frontlightOn != (lightOn ? 1 : 0));
+                       (lightOnChanged && SETTINGS.frontlightOn != (manual.on ? 1 : 0));
   if (changed) {
-    SETTINGS.frontlightBrightness = brightness;
-    SETTINGS.frontlightWarmth = warmth;
+    SETTINGS.frontlightBrightness = manual.brightness;
+    SETTINGS.frontlightWarmth = manual.warmth;
     SETTINGS.frontlightWarmthMemory = rememberedWarmth;
-    if (lightOnChanged) SETTINGS.frontlightOn = lightOn ? 1 : 0;
+    if (lightOnChanged) SETTINGS.frontlightOn = manual.on ? 1 : 0;
     SETTINGS.saveToFile();
   }
 }
@@ -107,37 +118,62 @@ void FrontlightPanelActivity::onExit() {
 void FrontlightPanelActivity::onBrightnessEvent(const fui::ActionEvent& event, void* user) {
   auto* self = static_cast<FrontlightPanelActivity*>(user);
   if (event.dragPermille < 0) return;
+  self->app.clearTapFlash();
   const auto value = percentFromPermille(event.dragPermille);
-  if (value) {
+  if (value && self->brightness != value) {
     self->brightness = value;
     Frontlight.setBrightness(value);
+    frontlightschedule::noteManual(frontlightschedule::Brightness);
   }
   if (self->lightOn != (value > 0)) {
     self->lightOn = value > 0;
     self->lightOnChanged = true;
     Frontlight.setOn(self->lightOn);
+    frontlightschedule::noteManual(frontlightschedule::Power);
   }
 }
 
 void FrontlightPanelActivity::onWarmthEvent(const fui::ActionEvent& event, void* user) {
   auto* self = static_cast<FrontlightPanelActivity*>(user);
   if (event.dragPermille < 0) return;
-  self->warmth = percentFromPermille(event.dragPermille);
-  if (self->warmth) self->rememberedWarmth = self->warmth;
-  Frontlight.setWarmth(self->warmth);
+  self->app.clearTapFlash();
+  const auto value = percentFromPermille(event.dragPermille);
+  if (value != self->warmth) {
+    self->warmth = value;
+    Frontlight.setWarmth(value);
+    frontlightschedule::noteManual(frontlightschedule::Warmth);
+    if (value) self->rememberedWarmth = value;
+  }
   if (self->warmth && !self->lightOn) self->toggleLight();
 }
 
 void FrontlightPanelActivity::onBrightnessStepEvent(const fui::ActionEvent& event, void* user) {
-  static_cast<FrontlightPanelActivity*>(user)->adjustBrightness(event.value);
+  auto* self = static_cast<FrontlightPanelActivity*>(user);
+  self->app.clearTapFlash();
+  self->adjustBrightness(event.value);
 }
 
 void FrontlightPanelActivity::onWarmthStepEvent(const fui::ActionEvent& event, void* user) {
-  static_cast<FrontlightPanelActivity*>(user)->adjustWarmth(event.value);
+  auto* self = static_cast<FrontlightPanelActivity*>(user);
+  self->app.clearTapFlash();
+  self->adjustWarmth(event.value);
 }
 
 void FrontlightPanelActivity::onTileEvent(const fui::ActionEvent& event, void* user) {
   static_cast<FrontlightPanelActivity*>(user)->runTile(event.value);
+}
+
+void FrontlightPanelActivity::onSettingsEvent(const fui::ActionEvent& event, void* user) {
+  auto* self = static_cast<FrontlightPanelActivity*>(user);
+  self->app.clearTapFlash();
+  switch (static_cast<quickui::SettingsDestination>(event.value)) {
+    case quickui::SettingsDestination::Bluetooth:
+      self->openBluetoothSettings();
+      break;
+    case quickui::SettingsDestination::Wifi:
+      self->openWifiSettings();
+      break;
+  }
 }
 
 void FrontlightPanelActivity::runTile(const int idx) {
@@ -184,22 +220,35 @@ void FrontlightPanelActivity::runTile(const int idx) {
     case quickui::Shortcut::Warm:
       toggleWarmth();
       break;
+    case quickui::Shortcut::Bluetooth:
+      SETTINGS.ble.enabled = SETTINGS.ble.enabled ? 0 : 1;
+      if (!SETTINGS.ble.enabled)
+        bleturner::switchOff();
+      else
+        bleturner::requestConnect();
+      SETTINGS.saveToFile();
+      if (!SETTINGS.ble.enabled) {
+        // The parent restores its page when the expanded sheet closes.
+        close();
+        return;
+      }
+      {
+        RenderLock lock;
+        syncBluetoothState(bluetoothui::current(SETTINGS.ble));
+      }
+      requestUpdate();
+      return;
     case quickui::Shortcut::Wifi:
-      persistLightSettings();
-      if (auto next =
-              makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput, false, WifiSelectionPurpose::Manage)) {
-        suspendedForWifi = true;
-        startActivityForResult(std::move(next), [this](const ActivityResult&) {
-          RenderLock lock;
-          syncLightState(true);
-          suspendedForWifi = false;
-          backdropPainted = false;
-          requestUpdate();
-        });
-      } else
-        LOG_ERR("QUICK", "OOM: Wi-Fi selection");
+      openWifiSettings();
       break;
     case quickui::Shortcut::Lock:
+      if (!BoardConfig::hasHomeKey()) return;
+      SETTINGS.touchScreenLocked = SETTINGS.touchScreenLocked ? 0 : 1;
+      mappedInput.swallowCurrentTouch();
+      mappedInput.resetHomeButtonInput();
+      SETTINGS.saveToFile();
+      close();
+      return;
     case quickui::Shortcut::Sleep:
       persistLightSettings();
       powermenu::request(powermenu::Action::Sleep);
@@ -229,11 +278,13 @@ void FrontlightPanelActivity::adjustBrightness(const int delta) {
   if (next) {
     brightness = static_cast<uint8_t>(next);
     Frontlight.setBrightness(brightness);
+    frontlightschedule::noteManual(frontlightschedule::Brightness);
   }
   if (lightOn != (next > 0)) {
     lightOn = next > 0;
     lightOnChanged = true;
     Frontlight.setOn(lightOn);
+    frontlightschedule::noteManual(frontlightschedule::Power);
   }
   requestUpdate();
 }
@@ -247,6 +298,7 @@ void FrontlightPanelActivity::adjustWarmth(const int delta) {
   warmth = static_cast<uint8_t>(next);
   if (warmth) rememberedWarmth = warmth;
   Frontlight.setWarmth(warmth);
+  frontlightschedule::noteManual(frontlightschedule::Warmth);
   if (warmth && !lightOn) toggleLight();
   requestUpdate();
 }
@@ -257,9 +309,11 @@ void FrontlightPanelActivity::toggleLight() {
   if (lightOn && brightness == 0) {
     brightness = BRIGHTNESS_STEP;
     Frontlight.setBrightness(brightness);
+    frontlightschedule::noteManual(frontlightschedule::Brightness);
   }
   lightOnChanged = true;
   Frontlight.setOn(lightOn);
+  frontlightschedule::noteManual(frontlightschedule::Power);
   requestUpdate();
 }
 
@@ -267,16 +321,50 @@ void FrontlightPanelActivity::toggleWarmth() {
   app.clearTapFlash();
   if (!Frontlight.hasColorTemperature()) return;
   if (lightOn && warmth) {
-    rememberedWarmth = warmth;
+    rememberedWarmth = frontlightschedule::manualWarmthMemory(warmth);
     warmth = 0;
   } else {
     warmth = rememberedWarmth;
     if (!lightOn) toggleLight();
   }
   Frontlight.setWarmth(warmth);
+  frontlightschedule::noteManual(frontlightschedule::Warmth);
   requestUpdate();
 }
 void FrontlightPanelActivity::close() { finish(); }
+
+void FrontlightPanelActivity::syncBluetoothState(const bluetoothui::State state) {
+  if (quickui::hasBluetoothStatus(bluetoothState) != quickui::hasBluetoothStatus(state)) resetUi();
+  bluetoothState = state;
+}
+
+void FrontlightPanelActivity::openBluetoothSettings() {
+  persistLightSettings();
+  auto next = makeUniqueNoThrow<BleSettingsActivity>(renderer, mappedInput);
+  if (!next) {
+    LOG_ERR("QUICK", "OOM: Bluetooth settings");
+    return;
+  }
+  startActivityForResult(std::move(next), [this](const ActivityResult&) { close(); });
+}
+
+void FrontlightPanelActivity::openWifiSettings() {
+  persistLightSettings();
+  auto next = makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput, false, WifiSelectionPurpose::Manage);
+  if (!next) {
+    LOG_ERR("QUICK", "OOM: Wi-Fi selection");
+    return;
+  }
+  suspendedForWifi = true;
+  startActivityForResult(std::move(next), [this](const ActivityResult&) {
+    RenderLock lock;
+    syncLightState(true);
+    wifiConnected = WiFi.status() == WL_CONNECTED;
+    suspendedForWifi = false;
+    backdropPainted = false;
+    requestUpdate();
+  });
+}
 
 bool FrontlightPanelActivity::handleHomeGesture() {
   close();
@@ -284,6 +372,20 @@ bool FrontlightPanelActivity::handleHomeGesture() {
 }
 
 void FrontlightPanelActivity::loop() {
+  const auto bluetooth = bluetoothui::current(SETTINGS.ble);
+  {
+    RenderLock lock(RenderLock::Mode::Try);
+    if (lock.ownsLock() && bluetoothState != bluetooth) {
+      syncBluetoothState(bluetooth);
+      requestUpdate();
+    }
+  }
+  if (brightness != std::max(MIN_BRIGHTNESS, Frontlight.brightness()) || warmth != Frontlight.warmth() ||
+      lightOn != Frontlight.isOn()) {
+    RenderLock lock;
+    syncLightState(false);
+    requestUpdate();
+  }
   if (mappedInput.sideButtonAction() == SideButtonAction::ToggleWarmth ||
       mappedInput.homeButtonAction() == HomeButtonAction::ToggleFrontlight) {
     RenderLock lock;
@@ -301,7 +403,16 @@ void FrontlightPanelActivity::loop() {
   lastTouchY = held ? touchY : -1;
   const auto touch = routeTouch(mappedInput, false, /*routeHeld=*/moved);
   if (touch.routed) {
-    if (app.invalidated()) requestUpdate();
+    if (app.invalidated()) {
+      if (held)
+        sliderPaintPending = true;
+      else
+        requestUpdate();
+    }
+    if (sliderPaintPending && millis() - lastPanelPaint.load() >= 120) {
+      sliderPaintPending = false;
+      requestUpdate();
+    }
     if (touch) {
       if (touch.event.dragPermille >= 0) draggingSlider = true;
       return;
@@ -325,6 +436,7 @@ void FrontlightPanelActivity::loop() {
   if (draggingSlider) {
     if (!touch.snap.touchHeld) {
       draggingSlider = false;
+      sliderPaintPending = false;
       requestUpdate();
     }
     return;
@@ -333,11 +445,12 @@ void FrontlightPanelActivity::loop() {
   if (!touch.snap.touchHeld && millis() - lastClockPoll >= 1000) {
     lastClockPoll = millis();
     tm local{};
-    const auto now = std::time(nullptr);
-    const bool valid = (now > 0 && localtime_r(&now, &local) && local.tm_year >= 120) || halClock.localTime(local);
-    const int minute = valid ? local.tm_hour * 60 + local.tm_min : -1;
-    if (minute != shownMinute) {
+    const int minute = panelLocalTime(local) ? local.tm_hour * 60 + local.tm_min : -1;
+    const bool connected = WiFi.status() == WL_CONNECTED;
+    RenderLock lock;
+    if (minute != shownMinute || wifiConnected != connected) {
       shownMinute = minute;
+      wifiConnected = connected;
       requestUpdate();
     }
   }
@@ -357,30 +470,30 @@ void FrontlightPanelActivity::loop() {
                                        [this] { adjustBrightness(BRIGHTNESS_STEP); });
 }
 
-int FrontlightPanelActivity::computePanelBottom() const {
-  return quickui::layout(uiTarget.deviceContext(), Frontlight.present(), Frontlight.hasColorTemperature(),
-                         mappedInput.hasTouch())
-      .bottom;
-}
 void FrontlightPanelActivity::panelScreen(UiScreen& screen, void* user) {
   static_cast<FrontlightPanelActivity*>(user)->buildPanelScreen(screen);
 }
-void FrontlightPanelActivity::buildPanelScreen(UiScreen& screen) {
-  chrome::headerHeight = 0;
-  pixelui::FontScope fonts(uiTarget, renderer, I18N.getLanguage() != Language::EN);
+void FrontlightPanelActivity::preparePanelModel() {
   status.status.battery.label = nullptr;
   GUI.applyHeaderStatus(renderer, status);
-  quickui::Model model;
+  panelModel = {};
+  auto& model = panelModel;
   tm local{};
-  const auto now = std::time(nullptr);
-  if ((now > 0 && localtime_r(&now, &local) && local.tm_year >= 120) || halClock.localTime(local)) {
-    std::snprintf(model.time, sizeof(model.time), "%02d:%02d", local.tm_hour, local.tm_min);
+  if (panelLocalTime(local)) {
+    if (SETTINGS.clockFormat == 1) {
+      const int hour = local.tm_hour % 12;
+      std::snprintf(model.time, sizeof(model.time), "%d:%02d %s", hour ? hour : 12, local.tm_min,
+                    local.tm_hour < 12 ? "AM" : "PM");
+    } else {
+      std::snprintf(model.time, sizeof(model.time), "%02d:%02d", local.tm_hour, local.tm_min);
+    }
     shownMinute = local.tm_hour * 60 + local.tm_min;
   } else {
     shownMinute = -1;
   }
   std::copy(std::begin(SETTINGS.quickActions), std::end(SETTINGS.quickActions), model.shortcuts);
-  model.wifiConnected = WiFi.status() == WL_CONNECTED;
+  model.bluetooth = bluetoothState;
+  model.wifiConnected = wifiConnected;
   model.brightness = lightOn ? brightness : 0;
   model.warmth = lightOn ? warmth : 0;
   model.rotateRight = SETTINGS.rotationDirection != 0;
@@ -393,15 +506,32 @@ void FrontlightPanelActivity::buildPanelScreen(UiScreen& screen) {
   model.touchOn = !mappedInput.isTouchscreenLocked();
   model.lightOn = lightOn;
   model.shadeBackdrop = !backdropPainted;
-  quickui::build(screen, model, panelWork);
+}
+
+void FrontlightPanelActivity::buildPanelScreen(UiScreen& screen) {
+  chrome::recordPaintedHeader(0, false);
+  pixelui::FontScope fonts(uiTarget, renderer, I18N.getLanguage() != Language::EN);
+  uiTarget.setFont(fui::HEADER_CLOCK_FONT, UI_10_FONT_ID);
+  quickui::build(screen, panelModel, panelWork);
 }
 
 void FrontlightPanelActivity::render(RenderLock&&) {
-  panelBottom = computePanelBottom();
+  preparePanelModel();
+  const auto device = uiTarget.deviceContext();
+  const auto layout = quickui::layout(device, panelModel.light, panelModel.temperature, panelModel.touch,
+                                      quickui::hasBluetoothStatus(panelModel.bluetooth));
+  const bool full = !backdropPainted || cleanRefreshPending || paintedWidth != device.width ||
+                    paintedHeight != device.height || paintedOrientation != uint8_t(renderer.getOrientation()) ||
+                    paintedLightHeader != chrome::lightHeader || panelBottom != layout.bottom;
+  panelBottom = layout.bottom;
+  const auto dirty = quickui::dirtyRegion(paintedModel, panelModel, layout, device.width);
+  const auto previousClip = uiTarget.clipRect();
+  const bool partial = !full && uiTarget.setClipRect(dirty);
 
   // fui::sheet draws the card body, its bottom rule, and the grabber during
   // renderUi(); the battery band at the card's top is part of the screen build.
   renderUi();
+  if (partial) uiTarget.setClipRect(previousClip);
   backdropPainted = true;
 
   // A tile that rewrote the whole frame (night mode) re-drives every pixel
@@ -409,6 +539,15 @@ void FrontlightPanelActivity::render(RenderLock&&) {
   // flip the whole frame's polarity without the FULL waveform's blackout
   // flash. Any faint residue clears with the panel's dedicated refresh tile
   // or the next scheduled clean refresh.
-  renderer.displayBuffer(cleanRefreshPending ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
+  if (partial)
+    renderer.displayWindow(dirty.x, dirty.y, dirty.width, dirty.height);
+  else
+    renderer.displayBuffer(cleanRefreshPending ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
   cleanRefreshPending = false;
+  paintedModel = panelModel;
+  paintedWidth = device.width;
+  paintedHeight = device.height;
+  paintedOrientation = uint8_t(renderer.getOrientation());
+  paintedLightHeader = chrome::lightHeader;
+  lastPanelPaint.store(millis());
 }

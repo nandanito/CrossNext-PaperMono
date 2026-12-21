@@ -11,7 +11,7 @@ a break with a game, all on the same e-ink device.
 
 This is a port of [CrossNext](https://github.com/manuelx900/CrossNext), which is
 based on [CrossPlay 1.14.2](https://github.com/ma-r-s/crossplay) and
-[CrossPoint 1.6.5](https://github.com/crosspoint-reader/crosspoint-reader), with
+[CrossPoint 2.0.0](https://github.com/crosspoint-reader/crosspoint-reader), with
 the FreeInk SDK. The reader, apps and games come from those projects; this fork
 adds what the PaperMono needs. Additional references include
 [CrossInk](https://github.com/uxjulia/CrossInk),
@@ -20,9 +20,10 @@ adds what the PaperMono needs. Additional references include
 For the Xteink X4 Pro, install [upstream CrossNext](https://github.com/manuelx900/CrossNext).
 
 > [!NOTE]
-> **Early port.** Installing over USB, the microSD card, reading, turning pages
-> and leaving a book have been tested on a PaperMono. The rest of the hardware is
-> still being checked; see the [hardware checklist](docs/papermono.md#hardware-verification).
+> **Early port.** CrossNext 2.1.0 has not been tested on a PaperMono yet.
+> Installing over USB, the microSD card, reading, turning pages and leaving a
+> book were tested with an earlier version. The rest of the hardware is still
+> being checked; see the [hardware checklist](docs/papermono.md#hardware-verification).
 
 ![CrossNext screens](docs/images/overview.png)
 
@@ -41,6 +42,7 @@ Both models use the same firmware. The Lite has no NFC or LoRa.
 | Clock (RX8130) | Supported |
 | Gyroscope (BMI270) | **Tilt Page Turn**, off by default; not yet tested |
 | Microphone, buzzer, RGB LED | SDK drivers only; no app uses them yet |
+| Bluetooth | Not enabled; CrossNext's page-turner support is X4 Pro only |
 | LoRa, NFC | Not supported |
 
 ### Touch controls
@@ -127,11 +129,12 @@ egg, name your pet and watch it grow as you read.
 
 PET needs `CrossNext-Resources.zip` on the microSD.
 See [PET's guide](docs/apps/pet.md) and
-[what's new in v1.4.0](docs/releases/CrossNext-v1.4.0.md).
+[what's new in 2.1.0](https://github.com/manuelx900/CrossNext/releases/tag/2.1.0).
 
-The interface starts with Noto Sans. Choose Noto Sans, Ubuntu or Noto Serif
-globally, by section, or for an individual app or game. Reading fonts are
-configured separately. Saved Jersey 25 choices migrate to Noto Sans.
+The interface starts with Noto Sans. Choose Noto Sans, Noto Serif, Ubuntu or
+Jersey 25 globally, by section, or for an individual app or game. Reading fonts
+are configured separately. Noto Serif for book text now loads from the resources
+on the microSD card; without them the reader uses Ubuntu.
 
 ## Read, study and play
 
@@ -194,6 +197,9 @@ Optional **CrossPoint Sync** keeps your account history and new local reading in
 
 ## Try the local simulator
 
+> CrossNext 2.x no longer publishes the sample card and resources that the
+> simulator build copies, so it does not currently build from a fresh checkout.
+
 Follow [Windows setup](docs/simulator-windows.md#setup-from-a-source-export), then
 run `Start-Simulator.cmd`. The local browser opens `http://127.0.0.1:8765/` and
 runs the firmware from these sources. There is no PaperMono simulator; it
@@ -232,7 +238,7 @@ CrossPlay supplies the app/game shelf and implementations; CrossPoint supplies
 the e-reader foundation. [CrossNext changes](docs/crossnext-changes.md) describes
 CrossNext's adaptations without claiming those inherited projects as new work.
 
-[What’s new in v1.4.0](docs/releases/CrossNext-v1.4.0.md)
+[What’s new in 2.1.0](https://github.com/manuelx900/CrossNext/releases/tag/2.1.0)
 
 ## Support CrossNext
 
