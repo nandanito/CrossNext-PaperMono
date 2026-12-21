@@ -19,9 +19,13 @@ enum class SettingAction {
   CustomiseStatusBar,
   ClockSettings,
   KOReaderSync,
+  BookOrbit,
   OPDSBrowser,
   Network,
+  Bluetooth,
   ClearCache,
+  PrepareBooks,
+  ImportCrossInk,
   CheckForUpdates,
   SdFirmwareUpdate,
   Language,
@@ -35,6 +39,7 @@ enum class SettingAction {
   UiPresentation,
   ReadingFormats,
   About,
+  Manga,
 };
 
 struct SettingInfo {
@@ -178,7 +183,11 @@ struct SettingInfo {
 };
 
 class SettingsActivity final : public UiTabListActivity {
+  bool settingsSavePending = false;
+  void persistSettings();
   bool categoryHome = true;
+  bool settingsListsReady = false;
+  bool readingResourcesReady = false;
   int selectedCategoryIndex = 0;  // Currently selected category
   int settingsCount = 0;
 
@@ -187,6 +196,8 @@ class SettingsActivity final : public UiTabListActivity {
   std::vector<SettingInfo> readerSettings;
   std::vector<SettingInfo> controlsSettings;
   std::vector<SettingInfo> systemSettings, librarySettings, connectivitySettings, deviceSettings;
+  std::vector<SettingInfo> mangaSettings;
+  int mangaReturnTop = 0, mangaReturnSelection = 0;
   const std::vector<SettingInfo>* currentSettings = nullptr;
 
   bool preserveQuickResumeTimeoutOn = false;
@@ -204,6 +215,8 @@ class SettingsActivity final : public UiTabListActivity {
   std::vector<freeink::ui::ListItem> rowItems_;
   void rebuildRowItems();
   void showCategoryHome();
+  void openManga();
+  void closeManga();
 
   static constexpr int categoryCount = 7;
   static constexpr StrId categoryNames[categoryCount] = {StrId::STR_CAT_DISPLAY,           StrId::STR_SETTINGS_READING,
@@ -239,6 +252,7 @@ class SettingsActivity final : public UiTabListActivity {
 
  public:
   explicit SettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput);
+  bool canEnterWhileRemoteStarts() const override { return true; }
   void onEnter() override;
   void onExit() override;
   void render(RenderLock&& lock) override;

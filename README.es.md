@@ -8,7 +8,7 @@ progreso y juega sin cambiar de dispositivo.
 
 Es una adaptación de [CrossNext](https://github.com/manuelx900/CrossNext), que
 parte de [CrossPlay 1.14.2](https://github.com/ma-r-s/crossplay) y
-[CrossPoint 1.6.5](https://github.com/crosspoint-reader/crosspoint-reader), con el
+[CrossPoint 2.0.0](https://github.com/crosspoint-reader/crosspoint-reader), con el
 FreeInk SDK. El lector, las apps y los juegos proceden de esos proyectos; este fork
 añade lo que necesita el PaperMono. Referencias adicionales:
 [CrossInk](https://github.com/uxjulia/CrossInk),
@@ -40,6 +40,7 @@ Ambos modelos usan el mismo firmware. El Lite no tiene NFC ni LoRa.
 | Reloj (RX8130) | Compatible |
 | Giroscopio (BMI270) | **Pasar página inclinando**, desactivado por defecto; aún sin probar |
 | Micrófono, zumbador, LED RGB | Solo controladores del SDK; ninguna app los usa todavía |
+| Bluetooth | No activado; los pasapáginas de CrossNext son solo para el X4 Pro |
 | LoRa, NFC | No compatibles |
 
 ### Controles táctiles
@@ -133,12 +134,13 @@ Elige un huevo, ponle nombre y acompáñalo mientras crece con tus lecturas.
 
 PET necesita `CrossNext-Resources.zip` en la microSD.
 Consulta [la guía de PET](docs/apps/pet.md) y
-[las novedades de v1.4.0](docs/releases/CrossNext-v1.4.0.md).
+[las novedades de 2.1.0](https://github.com/manuelx900/CrossNext/releases/tag/2.1.0).
 
 La interfaz utiliza Noto Sans con los ajustes nuevos. Puedes elegir Noto Sans,
-Ubuntu o Noto Serif para toda la interfaz, por sección o para una app o juego.
-La letra de lectura se configura por separado. Las preferencias de Jersey 25
-pasan a Noto Sans.
+Noto Serif, Ubuntu o Jersey 25 para toda la interfaz, por sección o para una app
+o juego. La letra de lectura se configura por separado. Noto Serif para los
+libros se carga ahora desde los recursos de la microSD; sin ellos, el lector
+usa Ubuntu.
 
 ## Qué incluye
 
@@ -223,7 +225,7 @@ consulta `THIRD-PARTY-NOTICES.txt`, `SOURCES.json` y `licenses/` en el paquete d
 microSD. Las portadas, libros, diccionarios y fuentes no cambian de licencia por
 estar incluidos en CrossNext.
 
-[Novedades de v1.4.0](docs/releases/CrossNext-v1.4.0.md)
+[Novedades de 2.1.0](https://github.com/manuelx900/CrossNext/releases/tag/2.1.0)
 
 ## Apoya CrossNext
 
