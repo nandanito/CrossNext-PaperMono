@@ -197,6 +197,9 @@ Optional **CrossPoint Sync** keeps your account history and new local reading in
 
 ## Try the local simulator
 
+> CrossNext 2.x no longer publishes the sample card and resources that the
+> simulator build copies, so it does not currently build from a fresh checkout.
+
 Follow [Windows setup](docs/simulator-windows.md#setup-from-a-source-export), then
 run `Start-Simulator.cmd`. The local browser opens `http://127.0.0.1:8765/` and
 runs the firmware from these sources. There is no PaperMono simulator; it

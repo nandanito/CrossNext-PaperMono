@@ -198,6 +198,9 @@ La sincronización opcional con **CrossPoint Sync** reúne el historial de tu cu
 
 ## Simulador local
 
+> CrossNext 2.x ya no publica la tarjeta de ejemplo ni los recursos que copia la
+> compilación del simulador, así que hoy no compila desde una copia nueva.
+
 En Windows sigue la [preparación del entorno](docs/simulator-windows.md) y abre
 `Start-Simulator.cmd`. El navegador muestra el firmware de estas fuentes en
 `http://127.0.0.1:8765/`. No hay simulador de PaperMono: simula el X4 Pro, que
